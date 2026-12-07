@@ -11,6 +11,19 @@ use std::{borrow::Cow, fmt::Debug, num::NonZeroU32, path::Path, sync::Mutex};
 
 use rusqlite::{config::DbConfig, InterruptHandle, OpenFlags, Transaction, TransactionBehavior};
 
+/// The page size of new databases. It matches the only page size that
+/// Gecko's encrypting VFS supports, `obfsvfs::kObfsPageSize`. Existing
+/// databases keep their page size, which can't change once a database has
+/// tables and is in WAL mode.
+pub const PAGE_SIZE: u32 = 8192;
+
+/// The size of the WAL, in bytes, at which SQLite checkpoints it into the
+/// database.
+pub const WAL_AUTOCHECKPOINT_BYTES: u32 = 512 * 1024;
+
+/// The size, in bytes, to which SQLite truncates the WAL after a checkpoint.
+pub const JOURNAL_SIZE_LIMIT_BYTES: u32 = 3 * WAL_AUTOCHECKPOINT_BYTES;
+
 /// A path to a physical SQLite database, and optional [`OpenFlags`] for
 /// interpreting that path.
 pub trait ConnectionPath {
@@ -74,15 +87,28 @@ impl Connection {
             path.flags().union(type_.flags()),
         )?;
 
+        // The page size and auto-vacuum mode of a new database must be set
+        // before WAL mode, which fixes them.
+        conn.pragma_update(None, "page_size", PAGE_SIZE)?;
+        // In WAL mode, `synchronous = NORMAL` can't corrupt the database, but
+        // a power loss or OS crash can lose the commits since the last
+        // checkpoint.
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA journal_size_limit = 524288; -- 512 KB.
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
              PRAGMA secure_delete = ON;
-             PRAGMA auto_vacuum = INCREMENTAL;
             ",
         )?;
+        let page_size: u32 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        conn.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            (WAL_AUTOCHECKPOINT_BYTES / page_size).max(1),
+        )?;
+        conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
 
         // Set hardening flags.
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
@@ -300,5 +326,70 @@ impl ToConnectionIncident for rusqlite::Error {
             }
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{schema::Schema, store::StorePath};
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("skv-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pragma(conn: &Connection, name: &str) -> i64 {
+        conn.read(|conn| conn.pragma_query_value(None, name, |row| row.get(0)))
+            .unwrap()
+    }
+
+    #[test]
+    fn new_database_pragmas() {
+        let dir = temp_dir("new-database-pragmas");
+        let path = StorePath::for_storage_dir(&dir);
+        let conn = Connection::new::<Schema>(&path, ConnectionType::ReadWrite).unwrap();
+        assert_eq!(pragma(&conn, "page_size"), i64::from(PAGE_SIZE));
+        assert_eq!(pragma(&conn, "synchronous"), 1);
+        assert_eq!(
+            pragma(&conn, "wal_autocheckpoint"),
+            i64::from(WAL_AUTOCHECKPOINT_BYTES / PAGE_SIZE)
+        );
+        assert_eq!(
+            pragma(&conn, "journal_size_limit"),
+            i64::from(JOURNAL_SIZE_LIMIT_BYTES)
+        );
+        assert_eq!(pragma(&conn, "auto_vacuum"), 2);
+        let mode: String = conn
+            .read(|conn| conn.pragma_query_value(None, "journal_mode", |row| row.get(0)))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        conn.close();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn existing_page_size_sets_autocheckpoint() {
+        let dir = temp_dir("existing-page-size");
+        let path = StorePath::for_storage_dir(&dir);
+        {
+            let conn = rusqlite::Connection::open(path.as_path()).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size = 32768;
+                 PRAGMA journal_mode = WAL;
+                 CREATE TABLE existing(id INTEGER PRIMARY KEY);",
+            )
+            .unwrap();
+        }
+        let conn = Connection::new::<Schema>(&path, ConnectionType::ReadWrite).unwrap();
+        assert_eq!(pragma(&conn, "page_size"), 32768);
+        assert_eq!(
+            pragma(&conn, "wal_autocheckpoint"),
+            i64::from(WAL_AUTOCHECKPOINT_BYTES / 32768)
+        );
+        conn.close();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
