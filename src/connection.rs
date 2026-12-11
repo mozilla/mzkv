@@ -88,15 +88,11 @@ impl Connection {
         )?;
 
         // These pragmas shape the database file, so only the writer sets
-        // them; a read-only connection fails to. The page size and
-        // auto-vacuum mode of a new database must be set before WAL mode,
-        // which fixes them.
+        // them. The page size of a new database must be set before WAL mode,
+        // which fixes it.
         if type_ == ConnectionType::ReadWrite {
             conn.pragma_update(None, "page_size", PAGE_SIZE)?;
-            conn.execute_batch(
-                "PRAGMA auto_vacuum = INCREMENTAL;
-                 PRAGMA journal_mode = WAL;",
-            )?;
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         }
         // In WAL mode, `synchronous = NORMAL` can't corrupt the database, but
         // a power loss or OS crash can lose the commits since the last
@@ -384,7 +380,6 @@ mod tests {
             pragma(&conn, "journal_size_limit"),
             i64::from(JOURNAL_SIZE_LIMIT_BYTES)
         );
-        assert_eq!(pragma(&conn, "auto_vacuum"), 2);
         let mode: String = conn
             .read(|conn| conn.pragma_query_value(None, "journal_mode", |row| row.get(0)))
             .unwrap();
