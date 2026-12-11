@@ -11,18 +11,18 @@ use std::{borrow::Cow, fmt::Debug, num::NonZeroU32, path::Path, sync::Mutex};
 
 use rusqlite::{config::DbConfig, InterruptHandle, OpenFlags, Transaction, TransactionBehavior};
 
-/// The page size of new databases. It matches the only page size that
-/// Gecko's encrypting VFS supports, `obfsvfs::kObfsPageSize`. Existing
-/// databases keep their page size, which can't change once a database has
-/// tables and is in WAL mode.
-pub const PAGE_SIZE: u32 = 8192;
+/// The page size of new databases. When at-rest encryption is enabled,
+/// Gecko's encrypting VFS is SQLite's default VFS, and it only encrypts
+/// pages of `obfsvfs::kObfsPageSize`. Note the page size of a database is
+/// fixed once it's in WAL mode.
+const PAGE_SIZE: u32 = 8192;
 
 /// The size of the WAL, in bytes, at which SQLite checkpoints it into the
 /// database.
-pub const WAL_AUTOCHECKPOINT_BYTES: u32 = 512 * 1024;
+const WAL_AUTOCHECKPOINT_BYTES: u32 = 512 * 1024;
 
 /// The size, in bytes, to which SQLite truncates the WAL after a checkpoint.
-pub const JOURNAL_SIZE_LIMIT_BYTES: u32 = 3 * WAL_AUTOCHECKPOINT_BYTES;
+const JOURNAL_SIZE_LIMIT_BYTES: u32 = 3 * WAL_AUTOCHECKPOINT_BYTES;
 
 /// A path to a physical SQLite database, and optional [`OpenFlags`] for
 /// interpreting that path.
@@ -87,16 +87,22 @@ impl Connection {
             path.flags().union(type_.flags()),
         )?;
 
-        // The page size and auto-vacuum mode of a new database must be set
-        // before WAL mode, which fixes them.
-        conn.pragma_update(None, "page_size", PAGE_SIZE)?;
+        // These pragmas shape the database file, so only the writer sets
+        // them; a read-only connection fails to. The page size and
+        // auto-vacuum mode of a new database must be set before WAL mode,
+        // which fixes them.
+        if type_ == ConnectionType::ReadWrite {
+            conn.pragma_update(None, "page_size", PAGE_SIZE)?;
+            conn.execute_batch(
+                "PRAGMA auto_vacuum = INCREMENTAL;
+                 PRAGMA journal_mode = WAL;",
+            )?;
+        }
         // In WAL mode, `synchronous = NORMAL` can't corrupt the database, but
         // a power loss or OS crash can lose the commits since the last
         // checkpoint.
         conn.execute_batch(
-            "PRAGMA auto_vacuum = INCREMENTAL;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
              PRAGMA secure_delete = ON;
@@ -334,11 +340,28 @@ mod tests {
     use super::*;
     use crate::{schema::Schema, store::StorePath};
 
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("skv-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A temporary directory that is removed when it goes out of scope, also
+    /// when a test fails. Declare it before the connections that use it, so
+    /// that they are dropped first.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("skv-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn store_path(&self) -> StorePath {
+            StorePath::for_storage_dir(&self.0)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn pragma(conn: &Connection, name: &str) -> i64 {
@@ -348,8 +371,8 @@ mod tests {
 
     #[test]
     fn new_database_pragmas() {
-        let dir = temp_dir("new-database-pragmas");
-        let path = StorePath::for_storage_dir(&dir);
+        let dir = TempDir::new("new-database-pragmas");
+        let path = dir.store_path();
         let conn = Connection::new::<Schema>(&path, ConnectionType::ReadWrite).unwrap();
         assert_eq!(pragma(&conn, "page_size"), i64::from(PAGE_SIZE));
         assert_eq!(pragma(&conn, "synchronous"), 1);
@@ -367,13 +390,27 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
         conn.close();
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reader_opens_after_writer() {
+        let dir = TempDir::new("reader-after-writer");
+        let path = dir.store_path();
+        let writer = Connection::new::<Schema>(&path, ConnectionType::ReadWrite).unwrap();
+        let reader = Connection::new::<Schema>(&path, ConnectionType::ReadOnly).unwrap();
+        assert_eq!(pragma(&reader, "synchronous"), 1);
+        assert_eq!(
+            pragma(&reader, "wal_autocheckpoint"),
+            i64::from(WAL_AUTOCHECKPOINT_BYTES / PAGE_SIZE)
+        );
+        reader.close();
+        writer.close();
     }
 
     #[test]
     fn existing_page_size_sets_autocheckpoint() {
-        let dir = temp_dir("existing-page-size");
-        let path = StorePath::for_storage_dir(&dir);
+        let dir = TempDir::new("existing-page-size");
+        let path = dir.store_path();
         {
             let conn = rusqlite::Connection::open(path.as_path()).unwrap();
             conn.execute_batch(
@@ -390,6 +427,5 @@ mod tests {
             i64::from(WAL_AUTOCHECKPOINT_BYTES / 32768)
         );
         conn.close();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
